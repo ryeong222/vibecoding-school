@@ -1,0 +1,367 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { Camera, Map, CheckCircle, XCircle, ChevronRight, Play, Info, Loader2, RefreshCw } from 'lucide-react';
+
+// API Key 설정 (실행 환경에서 자동 주입됨)
+const apiKey = "";
+
+// 미션 데이터 정의
+const MISSIONS = [
+  {
+    id: 1,
+    title: "왕의 즉위식이 열리던 곳",
+    name: "근정전",
+    hint: "경복궁의 중심이자 가장 크고 화려한 건물입니다. 국가의 큰 행사를 치르거나 외국 사신을 맞이하던 곳이에요. 마당에는 품계석이 세워져 있습니다."
+  },
+  {
+    id: 2,
+    title: "왕의 공식적인 집무실",
+    name: "사정전",
+    hint: "왕이 평소에 신하들과 나랏일을 의논하던 곳입니다. '생각하고 또 생각하여 정치를 하라'는 깊은 뜻을 담고 있는 건물입니다."
+  },
+  {
+    id: 3,
+    title: "왕의 일상생활 침전",
+    name: "강녕전",
+    hint: "왕이 잠을 자고 일상생활을 하던 공간입니다. 지붕 위를 잘 보세요! 다른 건물과 달리 하얀 선(용마루)이 없는 것이 특징입니다."
+  },
+  {
+    id: 4,
+    title: "물 위의 아름다운 누각",
+    name: "경회루",
+    hint: "연못 안에 지어진 크고 아름다운 2층 누각입니다. 나라에 경사가 있거나 외국 사신이 왔을 때 연회를 베풀던 곳이에요. 한국 지폐 1만원권 구권 뒷면에도 있었답니다!"
+  }
+];
+
+// 지수 백오프를 적용한 API 호출 함수
+const fetchWithRetry = async (url, options, retries = 5) => {
+  let delay = 1000;
+  for (let i = 0; i < retries; i++) {
+    try {
+      const response = await fetch(url, options);
+      if (response.ok) return response;
+      if (i === retries - 1) throw new Error(`HTTP error! status: ${response.status}`);
+    } catch (error) {
+      if (i === retries - 1) throw error;
+    }
+    await new Promise(r => setTimeout(r, delay));
+    delay *= 2;
+  }
+};
+
+export default function App() {
+  const [gameState, setGameState] = useState('start'); // start, playing, verifying, result, completed
+  const [currentMissionIndex, setCurrentMissionIndex] = useState(0);
+  const [capturedImage, setCapturedImage] = useState(null);
+  const [verificationResult, setVerificationResult] = useState(null); // 'success' or 'fail'
+  const [errorMessage, setErrorMessage] = useState('');
+
+  const fileInputRef = useRef(null);
+
+  const currentMission = MISSIONS[currentMissionIndex];
+
+  // 이미지 리사이징 함수 (모바일 고화질 사진을 API 전송용으로 축소)
+  const processImage = (file) => {
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          const MAX_WIDTH = 800;
+          const MAX_HEIGHT = 800;
+          let width = img.width;
+          let height = img.height;
+
+          if (width > height) {
+            if (width > MAX_WIDTH) {
+              height *= MAX_WIDTH / width;
+              width = MAX_WIDTH;
+            }
+          } else {
+            if (height > MAX_HEIGHT) {
+              width *= MAX_HEIGHT / height;
+              height = MAX_HEIGHT;
+            }
+          }
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, width, height);
+          resolve(canvas.toDataURL('image/jpeg', 0.8));
+        };
+        img.src = e.target.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  };
+
+  // 사진 업로드 핸들러
+  const handleImageUpload = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    try {
+      setGameState('verifying');
+      setErrorMessage('');
+      const base64Data = await processImage(file);
+      setCapturedImage(base64Data);
+      
+      await verifyImageWithGemini(base64Data, currentMission.name);
+    } catch (err) {
+      console.error(err);
+      setErrorMessage('이미지 처리 중 오류가 발생했습니다. 다시 시도해주세요.');
+      setGameState('result');
+      setVerificationResult('fail');
+    }
+  };
+
+  // Gemini AI를 이용한 이미지 검증
+  const verifyImageWithGemini = async (base64Data, buildingName) => {
+    try {
+      const mimeType = base64Data.split(';')[0].split(':')[1];
+      const base64 = base64Data.split(',')[1];
+
+      // AI에게 내릴 프롬프트 작성 (비교적 관대하게 궁궐/한옥 형태인지 판별)
+      const prompt = `사용자가 경복궁 현장 체험학습 중입니다. 이 사진이 '${buildingName}' 건물을 찍은 사진이거나, 혹은 전통적인 한옥/궁궐 건물의 모습이 명확히 담겨있나요? 
+      건물이 잘 보이면 'yes', 
+      바닥, 사람 얼굴만 크게 나온 셀카, 현대식 건물, 실내 등 전혀 상관없는 사진이면 'no'라고 대답해주세요. 
+      오직 'yes' 또는 'no'로만 대답하세요.`;
+
+      const payload = {
+        contents: [{
+          role: "user",
+          parts: [
+            { text: prompt },
+            { inlineData: { mimeType: mimeType, data: base64 } }
+          ]
+        }]
+      };
+
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+      
+      const response = await fetchWithRetry(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      const result = await response.json();
+      const text = result.candidates?.[0]?.content?.parts?.[0]?.text?.toLowerCase().trim() || 'no';
+
+      if (text.includes('yes')) {
+        setVerificationResult('success');
+      } else {
+        setVerificationResult('fail');
+      }
+      setGameState('result');
+
+    } catch (error) {
+      console.error("API Error:", error);
+      setErrorMessage('AI 판별 서버와 통신할 수 없습니다. (네트워크 오류 또는 API Key 미설정)');
+      // 에러 발생 시 진행을 막지 않기 위해 개발자 모드로 패스하는 옵션을 UI에 제공
+      setVerificationResult('error');
+      setGameState('result');
+    }
+  };
+
+  const nextMission = () => {
+    if (currentMissionIndex < MISSIONS.length - 1) {
+      setCurrentMissionIndex(prev => prev + 1);
+      setGameState('playing');
+      setCapturedImage(null);
+    } else {
+      setGameState('completed');
+    }
+  };
+
+  const retryMission = () => {
+    setGameState('playing');
+    setCapturedImage(null);
+  };
+
+  const startGame = () => {
+    setGameState('playing');
+    setCurrentMissionIndex(0);
+  };
+
+  // --- UI 컴포넌트 렌더링 ---
+
+  if (gameState === 'start') {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4 font-sans text-slate-800">
+        <div className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden">
+          <div className="bg-rose-800 p-8 text-center text-white">
+            <Map className="w-16 h-16 mx-auto mb-4 opacity-90" />
+            <h1 className="text-3xl font-bold mb-2">경복궁 탐험대</h1>
+            <p className="text-rose-100">숨겨진 역사를 찾아 사진을 찍어보세요!</p>
+          </div>
+          <div className="p-8">
+            <h2 className="text-lg font-semibold mb-4 text-slate-700">이용 안내</h2>
+            <ul className="space-y-3 text-slate-600 mb-8">
+              <li className="flex items-start"><span className="mr-2 text-rose-600">1.</span> 화면에 나오는 힌트를 보고 건물을 찾아가세요.</li>
+              <li className="flex items-start"><span className="mr-2 text-rose-600">2.</span> 건물 앞에 도착하면 카메라 버튼을 눌러 사진을 찍으세요.</li>
+              <li className="flex items-start"><span className="mr-2 text-rose-600">3.</span> AI가 사진을 확인하고 정답이면 다음 미션으로 넘어갑니다.</li>
+            </ul>
+            <button 
+              onClick={startGame}
+              className="w-full bg-rose-700 hover:bg-rose-800 text-white font-bold py-4 rounded-xl flex items-center justify-center transition-colors text-lg"
+            >
+              <Play className="w-5 h-5 mr-2" />
+              게임 시작하기
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (gameState === 'completed') {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4 font-sans text-slate-800">
+        <div className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden text-center p-8">
+          <CheckCircle className="w-20 h-20 mx-auto text-emerald-500 mb-6" />
+          <h1 className="text-3xl font-bold mb-4 text-slate-800">미션 올클리어!</h1>
+          <p className="text-slate-600 mb-8 leading-relaxed">
+            축하합니다! 경복궁의 주요 전각들을 모두 찾으셨네요.<br/>
+            조선 시대의 멋진 역사적 공간들을<br/>잘 감상하셨길 바랍니다.
+          </p>
+          <button 
+            onClick={() => setGameState('start')}
+            className="w-full bg-slate-800 hover:bg-slate-900 text-white font-bold py-4 rounded-xl transition-colors"
+          >
+            처음으로 돌아가기
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 font-sans text-slate-800 pb-10">
+      {/* 상단 프로그레스 바 */}
+      <div className="bg-white shadow-sm px-6 py-4 sticky top-0 z-10">
+        <div className="flex justify-between items-center mb-2">
+          <span className="text-sm font-bold text-rose-700">미션 {currentMissionIndex + 1} / {MISSIONS.length}</span>
+          <span className="text-sm text-slate-500">{currentMission.name}</span>
+        </div>
+        <div className="w-full bg-slate-200 rounded-full h-2.5">
+          <div 
+            className="bg-rose-600 h-2.5 rounded-full transition-all duration-500" 
+            style={{ width: `${((currentMissionIndex) / MISSIONS.length) * 100}%` }}
+          ></div>
+        </div>
+      </div>
+
+      <div className="max-w-md mx-auto px-4 mt-6">
+        
+        {/* 미션 플레이 화면 */}
+        {gameState === 'playing' && (
+          <div className="animate-fade-in">
+            <div className="bg-white rounded-2xl shadow-md p-6 mb-6 border-t-4 border-rose-700">
+              <h2 className="text-2xl font-bold mb-2 text-slate-800">{currentMission.title}</h2>
+              <p className="text-slate-600 leading-relaxed mb-4 mt-4">
+                {currentMission.hint}
+              </p>
+              <div className="bg-rose-50 p-4 rounded-lg flex items-start mt-6">
+                <Info className="w-5 h-5 text-rose-600 mr-2 flex-shrink-0 mt-0.5" />
+                <p className="text-sm text-rose-800">
+                  해당 건물을 찾았다면 아래 카메라 버튼을 눌러 사진을 찍어주세요. 건물이 잘 보이게 찍어야 인증됩니다!
+                </p>
+              </div>
+            </div>
+
+            <input 
+              type="file" 
+              accept="image/*" 
+              capture="environment" 
+              onChange={handleImageUpload} 
+              ref={fileInputRef}
+              className="hidden" 
+            />
+            
+            <button 
+              onClick={() => fileInputRef.current.click()}
+              className="w-full bg-indigo-600 hover:bg-indigo-700 shadow-lg text-white font-bold py-5 rounded-2xl flex items-center justify-center transition-transform transform hover:scale-[1.02] active:scale-95 text-lg"
+            >
+              <Camera className="w-6 h-6 mr-3" />
+              사진 찍고 인증하기
+            </button>
+          </div>
+        )}
+
+        {/* 검증 중 화면 */}
+        {gameState === 'verifying' && (
+          <div className="bg-white rounded-2xl shadow-md p-10 text-center animate-fade-in mt-10">
+            <Loader2 className="w-16 h-16 text-indigo-600 animate-spin mx-auto mb-6" />
+            <h2 className="text-xl font-bold text-slate-800 mb-2">사진 분석 중...</h2>
+            <p className="text-slate-500">AI가 조선시대 지식을 총동원하여<br/>사진을 확인하고 있습니다.</p>
+          </div>
+        )}
+
+        {/* 결과 화면 */}
+        {gameState === 'result' && (
+          <div className="bg-white rounded-2xl shadow-md overflow-hidden animate-fade-in">
+            {capturedImage && (
+              <div className="w-full h-64 bg-slate-200 relative">
+                <img src={capturedImage} alt="Captured" className="w-full h-full object-cover" />
+                <div className="absolute inset-0 bg-black bg-opacity-40 flex items-center justify-center">
+                  {verificationResult === 'success' && <CheckCircle className="w-24 h-24 text-emerald-400" />}
+                  {verificationResult === 'fail' && <XCircle className="w-24 h-24 text-rose-500" />}
+                </div>
+              </div>
+            )}
+            
+            <div className="p-6 text-center">
+              {verificationResult === 'success' ? (
+                <>
+                  <h2 className="text-2xl font-bold text-emerald-600 mb-2">인증 성공!</h2>
+                  <p className="text-slate-600 mb-6">정확히 <strong>{currentMission.name}</strong>을(를) 찾으셨군요. 훌륭합니다!</p>
+                  <button 
+                    onClick={nextMission}
+                    className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-4 rounded-xl flex items-center justify-center transition-colors text-lg"
+                  >
+                    다음 미션으로 <ChevronRight className="w-5 h-5 ml-1" />
+                  </button>
+                </>
+              ) : verificationResult === 'error' ? (
+                <>
+                  <h2 className="text-2xl font-bold text-orange-600 mb-2">시스템 오류</h2>
+                  <p className="text-slate-600 mb-4 text-sm">{errorMessage}</p>
+                  <div className="flex gap-3">
+                    <button 
+                      onClick={retryMission}
+                      className="flex-1 bg-slate-200 text-slate-800 font-bold py-4 rounded-xl flex items-center justify-center transition-colors"
+                    >
+                      <RefreshCw className="w-5 h-5 mr-2" /> 다시 시도
+                    </button>
+                    {/* 강제 패스 버튼 (오프라인/API 에러 대비) */}
+                    <button 
+                      onClick={nextMission}
+                      className="flex-1 bg-orange-500 text-white font-bold py-4 rounded-xl flex items-center justify-center transition-colors"
+                    >
+                      건너뛰기 <ChevronRight className="w-5 h-5 ml-1" />
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <h2 className="text-2xl font-bold text-rose-600 mb-2">아쉬워요!</h2>
+                  <p className="text-slate-600 mb-6">
+                    사진에서 <strong>{currentMission.name}</strong>의 명확한 모습을 찾을 수 없어요. 건물이 잘 보이게 다시 찍어보세요!
+                  </p>
+                  <button 
+                    onClick={retryMission}
+                    className="w-full bg-rose-600 hover:bg-rose-700 text-white font-bold py-4 rounded-xl flex items-center justify-center transition-colors text-lg"
+                  >
+                    <RefreshCw className="w-5 h-5 mr-2" /> 다시 사진 찍기
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+      </div>
+    </div>
+  );
+}
